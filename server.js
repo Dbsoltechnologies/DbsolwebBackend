@@ -1,850 +1,1202 @@
-import dotenv from "dotenv";
-import cors from "cors";
+﻿
+import "dotenv/config";
 import express from "express";
+import cors from "cors";
+import jwt from "jsonwebtoken";
+import bcrypt from "bcrypt";
 import nodemailer from "nodemailer";
-import { createClient } from "@supabase/supabase-js";
-
-dotenv.config();
-
-
-// Read an env value, trimming spaces and stripping accidental surrounding
-// quotes (Render does not strip quotes the way dotenv does).
-const readEnv = (...names) => {
-  for (const name of names) {
-    const raw = process.env[name];
-    if (typeof raw !== "string") continue;
-    const cleaned = raw.trim().replace(/^["']|["']$/g, "").trim();
-    if (cleaned) return cleaned;
-  }
-  return "";
-};
-
-let supabaseUrl = readEnv(
-  "SUPABASE_URL",
-  "NEXT_PUBLIC_SUPABASE_URL",
-).replace(/\/+$/, "");
-
-// Accept a bare domain (e.g. "xxxx.supabase.co") by adding https://.
-if (
-  supabaseUrl &&
-  !/^https?:\/\//i.test(supabaseUrl) &&
-  /^[\w.-]+\.[a-z]{2,}(\/.*)?$/i.test(supabaseUrl)
-) {
-  supabaseUrl = `https://${supabaseUrl}`;
-}
-const supabaseKey = readEnv(
-  "SUPABASE_PUBLISHABLE_KEY",
-  "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
-);
-const supabaseServiceRoleKey = readEnv(
-  "SUPABASE_SERVICE_ROLE_KEY",
-  "SUPABASE_SECRET_KEY",
-);
-const hasValidSupabaseUrl = /^https?:\/\/[^\s]+$/i.test(supabaseUrl);
-console.log("Supabase configuration status:");
-console.log("URL valid:", hasValidSupabaseUrl);
-console.log("URL:", supabaseUrl || "(not set)");
-console.log("Publishable key:", Boolean(supabaseKey));
-console.log("Service role key:", Boolean(supabaseServiceRoleKey));
-
-const supabaseConfigured = Boolean(hasValidSupabaseUrl && supabaseKey);
-
-if (supabaseUrl && !hasValidSupabaseUrl) {
-  console.warn(
-    "SUPABASE_URL is set but is not a valid http(s) URL. Check for quotes or spaces in the hosting environment.",
-  );
-}
+import { sql, poolPromise } from "./db.js";
 
 const app = express();
-const authClient = supabaseConfigured ? createClient(supabaseUrl, supabaseKey, {
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false,
-  },
-}) : null;
-const accountLookupClient = supabaseConfigured && supabaseServiceRoleKey
-  ? createClient(supabaseUrl, supabaseServiceRoleKey, {
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false,
-    },
-  })
-  : null;
+
+const PORT = Number(process.env.PORT || 5000);
+const JWT_SECRET = process.env.JWT_SECRET;
+const TOKEN_TTL = "7d";
+
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+    throw new Error("Set a JWT_SECRET of at least 32 characters in .env");
+}
 
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-const authenticate = async (req, res, next) => {
-  if (!supabaseConfigured) {
-    return res.status(503).json({
-      success: false,
-      message: "Supabase authentication is not configured.",
+// --------------------------------------------------
+// DATABASE HELPERS
+// --------------------------------------------------
+
+const getPool = () => poolPromise;
+
+const hasColumn = async (tableName, columnName) => {
+    const pool = await getPool();
+
+    const result = await pool.request()
+        .input("tableName", sql.NVarChar(128), tableName)
+        .input("columnName", sql.NVarChar(128), columnName)
+        .query(`
+            SELECT COUNT(*) AS total
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = 'dbo'
+              AND TABLE_NAME = @tableName
+              AND COLUMN_NAME = @columnName
+        `);
+
+    return result.recordset[0].total > 0;
+};
+
+const signToken = (user) => {
+    return jwt.sign(user, JWT_SECRET, {
+        expiresIn: TOKEN_TTL
     });
-  }
-
-  const authorization = req.get("authorization") || "";
-  const token = authorization.startsWith("Bearer ")
-    ? authorization.slice("Bearer ".length)
-    : "";
-
-  if (!token) {
-    return res.status(401).json({ success: false, message: "Sign-in required." });
-  }
-
-const { data, error } = await authClient.auth.getUser(token);
-  if (error || !data.user) {
-    return res.status(401).json({ success: false, message: "Session expired. Sign in again." });
-  }
-
-  // Data access uses the service-role client so the API works even when the
-  // database has RLS enabled without matching policies. User authorization is
-  // enforced per endpoint (requireAdmin / user_id filters) below.
-  req.supabase = accountLookupClient || createClient(supabaseUrl, supabaseKey, {
-    global: {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    },
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false,
-    },
-  });
-  req.user = data.user;
-  next();
-};
-const requireAdmin = async (req, res, next) => {
-  const { data, error } = await req.supabase
-    .from("admin")
-    .select("email")
-    .eq("email", req.user.email)
-    .maybeSingle();
-
-  if (error) {
-    return res.status(403).json({
-      success: false,
-      message: "Unable to verify admin access."
-    });
-  }
-
-  if (!data) {
-    return res.status(403).json({
-      success: false,
-      message: "Admin access required."
-    });
-  }
-
-  next();
-};
- 
-
-const getProfile = async (supabase, email) => {
-  const [adminResult, employeeResult] = await Promise.all([
-    supabase
-      .from("admin")
-      .select("admin_name,email,phone")
-      .eq("email", email)
-      .maybeSingle(),
-    supabase
-      .from("employee")
-      .select(
-        "emp_id,user_id,first_name,last_name,email,mobile,department,designation,status,is_admin",
-      )
-      .eq("email", email)
-      .maybeSingle(),
-  ]);
-
-  if (adminResult.error) throw adminResult.error;
-  if (employeeResult.error) throw employeeResult.error;
-
-  if (!adminResult.data && !employeeResult.data) {
-    return null;
-  }
-
-  return {
-    role: adminResult.data ? "admin" : "employee",
-    email,
-    name: adminResult.data?.admin_name ||
-      [employeeResult.data?.first_name, employeeResult.data?.last_name]
-        .filter(Boolean)
-        .join(" "),
-    admin: adminResult.data,
-    employee: employeeResult.data,
-  };
 };
 
-const isAdminEmail = async (supabase, email) => {
-  const { data, error } = await supabase
-    .from("admin")
-    .select("email")
-    .eq("email", email)
-    .maybeSingle();
+// --------------------------------------------------
+// AUTHENTICATION
+// --------------------------------------------------
 
-  if (error) throw error;
-  return Boolean(data);
+const authenticate = (req, res, next) => {
+    const authHeader = req.headers.authorization || "";
+
+    const token = authHeader.startsWith("Bearer ")
+        ? authHeader.substring(7)
+        : "";
+
+    if (!token) {
+        return res.status(401).json({
+            success: false,
+            message: "Please sign in first."
+        });
+    }
+
+    try {
+        req.user = jwt.verify(token, JWT_SECRET);
+        next();
+    } catch {
+        return res.status(401).json({
+            success: false,
+            message: "Invalid or expired session."
+        });
+    }
 };
 
-// Find a Supabase Auth user by id or email. Returns null when none exists.
-const findAuthUser = async ({ id, email } = {}) => {
-  if (!accountLookupClient) return null;
+const requireAdmin = (req, res, next) => {
+    if (req.user.role !== "admin") {
+        return res.status(403).json({
+            success: false,
+            message: "Admin access required."
+        });
+    }
 
-  if (id) {
-    const { data, error } = await accountLookupClient.auth.admin.getUserById(id);
-    if (!error && data?.user) return data.user;
-  }
-
-  if (!email) return null;
-
-  let page = 1;
-  const perPage = 1000;
-  for (;;) {
-    const { data, error } = await accountLookupClient.auth.admin.listUsers({
-      page,
-      perPage,
-    });
-    if (error) throw error;
-    const match = data.users.find(
-      (user) => user.email?.toLowerCase() === email.toLowerCase(),
-    );
-    if (match) return match;
-    if (data.users.length < perPage) return null;
-    page += 1;
-  }
+    next();
 };
 
-const EMPLOYEE_SELECT =
-  "emp_id,user_id,first_name,last_name,email,mobile,alternate_mobile,gender,dob,department,designation,joining_date,salary,employee_type,leave_balance,permanent_address,temporary_address,marital_status,status,is_admin";
+// --------------------------------------------------
+// EMPLOYEE LOGIN
+// Requires Employee.password_hash (bcrypt hash)
+// --------------------------------------------------
 
 app.post("/api/login", async (req, res) => {
-  const requestBody = req.body && typeof req.body === "object" ? req.body : {};
-  const loginId = String(requestBody.loginId || "").trim();
-  const password = requestBody.password;
+    try {
+        const { loginId, empId, password } = req.body;
 
-  if (!loginId || typeof password !== "string" || !password) {
-    return res.status(400).json({
-      success: false,
-      message: "Employee/admin ID and password are required.",
-    });
-  }
+        const identifier = String(loginId || empId || "").trim();
 
-  if (!accountLookupClient) {
-    return res.status(503).json({
-      success: false,
-      message: "ID-based sign-in is unavailable because the server account lookup is not configured.",
-    });
-  }
+        if (!identifier || !password) {
+            return res.status(400).json({
+                success: false,
+                message: "Employee ID and password are required."
+            });
+        }
 
-  let accountEmail;
-  try {
-    const [adminResult, employeeResult] = await Promise.all([
-      accountLookupClient
-        .from("admin")
-        .select("email")
-        .eq("admin_id", loginId)
-        .maybeSingle(),
-      accountLookupClient
-        .from("employee")
-        .select("email")
-        .eq("emp_id", loginId)
-        .maybeSingle(),
-    ]);
+        const pool = await getPool();
 
-    if (adminResult.error) throw adminResult.error;
-    if (employeeResult.error) throw employeeResult.error;
+        // Employee schema uses emp_id and email.
+        const result = await pool.request()
+            .input("identifier", sql.VarChar(255), identifier)
+            .query(`
+                SELECT TOP 1 *
+                FROM dbo.Employee
+                WHERE emp_id = @identifier
+                   OR LOWER(email) = LOWER(@identifier)
+            `);
 
-    if (adminResult.data && employeeResult.data) {
-      return res.status(409).json({
-        success: false,
-        message: "This ID matches multiple accounts. Contact your administrator.",
-      });
+        const employee = result.recordset[0];
+
+        if (!employee) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid employee ID or password."
+            });
+        }
+
+        if (!employee.password_hash) {
+            return res.status(501).json({
+                success: false,
+                message: "Employee password_hash is not configured. Add a secure password hash before enabling login."
+            });
+        }
+
+        const validPassword = await bcrypt.compare(
+            password,
+            employee.password_hash
+        );
+
+        if (!validPassword) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid employee ID or password."
+            });
+        }
+
+        const user = {
+            id: employee.user_id || null,
+            empId: employee.emp_id,
+            email: employee.email,
+            name: `${employee.first_name} ${employee.last_name}`.trim(),
+            role: "employee"
+        };
+
+        const token = signToken(user);
+
+        return res.json({
+            success: true,
+            message: "Employee login successful.",
+            token,
+            session: {
+                access_token: token,
+                token_type: "bearer"
+            },
+            user
+        });
+
+    } catch (error) {
+        console.error("Employee login error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to login.",
+            error: error.message
+        });
     }
-
-    accountEmail = adminResult.data?.email || employeeResult.data?.email;
-  } catch (error) {
-    console.error("Login ID lookup failed:", error.message);
-    return res.status(500).json({
-      success: false,
-      message: "Unable to look up this account.",
-    });
-  }
-
-  if (!accountEmail) {
-    return res.status(401).json({
-      success: false,
-      message: "Invalid ID or password.",
-    });
-  }
-
-  const { data, error } = await authClient.auth.signInWithPassword({
-    email: accountEmail,
-    password,
-  });
-
-  if (error || !data.session || !data.user) {
-    return res.status(401).json({
-      success: false,
-      message: "Invalid ID or password.",
-    });
-  }
-
-  try {
-    const profile = await getProfile(accountLookupClient, data.user.email);
-    if (!profile) {
-      return res.status(403).json({
-        success: false,
-        message: "No employee or admin profile matches this email.",
-      });
-    }
-
-    res.json({
-      success: true,
-      session: {
-        access_token: data.session.access_token,
-        refresh_token: data.session.refresh_token,
-        expires_at: data.session.expires_at,
-        token_type: data.session.token_type,
-      },
-      user: {
-        id: data.user.id,
-        email: data.user.email,
-        role: profile.role,
-        name: profile.name,
-      },
-    });
-  } catch (error) {
-    console.error("Login profile lookup failed:", error.message);
-    res.status(500).json({ success: false, message: "Unable to load account profile." });
-  }
 });
+
+// --------------------------------------------------
+// ADMIN LOGIN
+// Requires Admin.password_hash (bcrypt hash)
+// --------------------------------------------------
+
+app.post("/api/admin/login", async (req, res) => {
+    try {
+        const { loginId, password } = req.body;
+
+        const identifier = String(loginId || "").trim();
+
+        if (!identifier || !password) {
+            return res.status(400).json({
+                success: false,
+                message: "Admin ID and password are required."
+            });
+        }
+
+        const pool = await getPool();
+
+        const hasPassword = await hasColumn("Admin", "password_hash");
+
+        if (!hasPassword) {
+            return res.status(501).json({
+                success: false,
+                message: "Admin login is not configured. The Admin table needs a password_hash column."
+            });
+        }
+
+        const result = await pool.request()
+            .input("identifier", sql.VarChar(255), identifier)
+            .query(`
+                SELECT TOP 1 *
+                FROM dbo.Admin
+                WHERE admin_id = @identifier
+                   OR LOWER(email) = LOWER(@identifier)
+            `);
+
+        const admin = result.recordset[0];
+
+        if (!admin || !admin.password_hash) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid admin ID or password."
+            });
+        }
+
+        const validPassword = await bcrypt.compare(
+            password,
+            admin.password_hash
+        );
+
+        if (!validPassword) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid admin ID or password."
+            });
+        }
+
+        const user = {
+            id: String(admin.id),
+            adminId: admin.admin_id,
+            email: admin.email,
+            name: admin.admin_name,
+            role: "admin"
+        };
+
+        const token = signToken(user);
+
+        return res.json({
+            success: true,
+            message: "Admin login successful.",
+            token,
+            user
+        });
+
+    } catch (error) {
+        console.error("Admin login error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Admin login failed.",
+            error: error.message
+        });
+    }
+});
+
+// --------------------------------------------------
+// EMPLOYEE PROFILE
+// --------------------------------------------------
 
 app.get("/api/profile", authenticate, async (req, res) => {
-  try {
-    const profile = await getProfile(req.supabase, req.user.email);
-    if (!profile) {
-      return res.status(404).json({ success: false, message: "Profile not found." });
+    try {
+        if (req.user.role === "admin") {
+            return res.json({
+                success: true,
+                role: "admin",
+                name: req.user.name,
+                email: req.user.email
+            });
+        }
+
+        const pool = await getPool();
+
+        const result = await pool.request()
+            .input("empId", sql.VarChar(50), req.user.empId)
+            .query(`
+                SELECT *
+                FROM dbo.Employee
+                WHERE emp_id = @empId
+            `);
+
+        if (!result.recordset.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Employee profile not found."
+            });
+        }
+
+        return res.json({
+            success: true,
+            employee: result.recordset[0]
+        });
+
+    } catch (error) {
+        console.error("Profile error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load employee profile."
+        });
     }
-    res.json(profile);
-  } catch (error) {
-    console.error("Profile API error:", error.message);
-    res.status(500).json({ success: false, message: "Unable to load profile." });
-  }
 });
+
+// --------------------------------------------------
+// GET ALL EMPLOYEES
+// --------------------------------------------------
 
 app.get("/api/employees", authenticate, async (req, res) => {
-  let isAdmin;
-  try {
-    isAdmin = await isAdminEmail(req.supabase, req.user.email);
-  } catch (error) {
-    console.error("Employee admin check error:", error.message);
-    return res.status(500).json({ success: false, message: "Unable to load employees." });
-  }
+    try {
+        const pool = await getPool();
 
-  let query = req.supabase
-    .from("employee")
-    .select(
-      "emp_id,user_id,first_name,last_name,email,mobile,alternate_mobile,gender,dob,department,designation,joining_date,salary,employee_type,leave_balance,permanent_address,temporary_address,marital_status,status,is_admin",
-    );
+        if (req.user.role === "admin") {
+            const result = await pool.request().query(`
+                SELECT *
+                FROM dbo.Employee
+                ORDER BY emp_id
+            `);
 
-  if (!isAdmin) {
-    query = query.eq("email", req.user.email);
-  }
+            return res.json({
+                success: true,
+                employees: result.recordset
+            });
+        }
 
-  const { data, error } = await query.order("emp_id");
+        const result = await pool.request()
+            .input("empId", sql.VarChar(50), req.user.empId)
+            .query(`
+                SELECT *
+                FROM dbo.Employee
+                WHERE emp_id = @empId
+            `);
 
-  if (error) {
-    console.error("Employees API error:", error.message);
-    return res.status(500).json({ success: false, message: "Unable to load employees." });
-  }
-  res.json(data);
+        return res.json({
+            success: true,
+            employees: result.recordset
+        });
+
+    } catch (error) {
+        console.error("Employees error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load employees."
+        });
+    }
 });
+
+// --------------------------------------------------
+// CREATE EMPLOYEE
+// --------------------------------------------------
 
 app.post("/api/employees", authenticate, requireAdmin, async (req, res) => {
-  const { password, ...employee } =
-    req.body && typeof req.body === "object" ? req.body : {};
-
-  if (!employee.emp_id || !employee.first_name || !employee.last_name || !employee.email) {
-    return res.status(400).json({
-      success: false,
-      message: "Employee ID, first name, last name, and email are required.",
-    });
-  }
-
-  if (!accountLookupClient) {
-    return res.status(503).json({
-      success: false,
-      message: "Login account creation is not configured on the server.",
-    });
-  }
-
-  const email = String(employee.email).trim().toLowerCase();
-  employee.email = email;
-
-  if (typeof password !== "string" || password.length < 8) {
-    return res.status(400).json({
-      success: false,
-      message: "A login password of at least 8 characters is required to create an employee login.",
-    });
-  }
-
-  let authUser;
-  try {
-    const existingUser = await findAuthUser({ email });
-    if (existingUser) {
-      return res.status(409).json({
-        success: false,
-        message: "A login already exists for this email. Use a different email.",
-      });
-    }
-
-    const { data, error } = await accountLookupClient.auth.admin.createUser({
-      email,
-      password,
-      email_confirm: true,
-    });
-    if (error) throw error;
-    authUser = data.user;
-  } catch (error) {
-    console.error("Create employee login error:", error.message);
-    return res.status(400).json({
-      success: false,
-      message: `Unable to create employee login: ${error.message}`,
-    });
-  }
-
-  const { data, error } = await req.supabase
-    .from("employee")
-    .insert({ ...employee, email, user_id: authUser.id })
-    .select(EMPLOYEE_SELECT)
-    .maybeSingle();
-
-  if (error) {
-    console.error("Create employee API error:", error.message);
     try {
-      await accountLookupClient.auth.admin.deleteUser(authUser.id);
-    } catch (cleanupError) {
-      console.error("Create employee rollback error:", cleanupError.message);
+        const {
+            emp_id,
+            first_name,
+            last_name,
+            email,
+            mobile,
+            department,
+            designation,
+            joining_date,
+            employee_type,
+            password,
+            alternate_mobile,
+            gender,
+            dob,
+            salary,
+            leave_balance,
+            permanent_address,
+            temporary_address,
+            marital_status,
+            status
+        } = req.body;
+
+        if (!emp_id || !first_name || !last_name || !email) {
+            return res.status(400).json({
+                success: false,
+                message: "Employee ID, first name, last name and email are required."
+            });
+        }
+
+        const trimmedPassword = String(password || "").trim();
+        if (trimmedPassword && trimmedPassword.length < 8) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 8 characters."
+            });
+        }
+
+        const pool = await getPool();
+
+        const request = pool.request()
+            .input("emp_id", sql.VarChar(50), String(emp_id).trim())
+            .input("first_name", sql.NVarChar(100), String(first_name).trim())
+            .input("last_name", sql.NVarChar(100), String(last_name).trim())
+            .input("email", sql.NVarChar(255), String(email).trim().toLowerCase())
+            .input("mobile", sql.VarChar(20), mobile || null)
+            .input("department", sql.NVarChar(100), department || null)
+            .input("designation", sql.NVarChar(100), designation || null);
+
+        const optionalColumns = [
+            ["joining_date", joining_date, sql.Date],
+            ["employee_type", employee_type, sql.VarChar(50)],
+            ["alternate_mobile", alternate_mobile, sql.VarChar(20)],
+            ["gender", gender, sql.VarChar(20)],
+            ["dob", dob, sql.Date],
+            ["salary", salary, sql.Decimal(12, 2)],
+            ["leave_balance", leave_balance, sql.Int],
+            ["permanent_address", permanent_address, sql.NVarChar(sql.MAX)],
+            ["temporary_address", temporary_address, sql.NVarChar(sql.MAX)],
+            ["marital_status", marital_status, sql.VarChar(50)],
+            ["status", status, sql.VarChar(20)]
+        ];
+
+        let extraColumns = "";
+        let extraValues = "";
+
+        for (const [column, value, type] of optionalColumns) {
+            if (value !== undefined && value !== "" && await hasColumn("Employee", column)) {
+                request.input(column, type, value);
+                extraColumns += `, [${column}]`;
+                extraValues += `, @${column}`;
+            }
+        }
+
+        if (trimmedPassword && await hasColumn("Employee", "password_hash")) {
+            const passwordHash = await bcrypt.hash(trimmedPassword, 10);
+            request.input("password_hash", sql.VarChar(255), passwordHash);
+            extraColumns += ", [password_hash]";
+            extraValues += ", @password_hash";
+        }
+
+        await request.query(`
+            INSERT INTO dbo.Employee (
+                emp_id,
+                first_name,
+                last_name,
+                email,
+                mobile,
+                department,
+                designation
+                ${extraColumns}
+            )
+            VALUES (
+                @emp_id,
+                @first_name,
+                @last_name,
+                @email,
+                @mobile,
+                @department,
+                @designation
+                ${extraValues}
+            )
+        `);
+
+        return res.status(201).json({
+            success: true,
+            message: "Employee created successfully."
+        });
+
+    } catch (error) {
+        console.error("Create employee error:", error.message);
+
+        return res.status(400).json({
+            success: false,
+            message: "Unable to create employee.",
+            error: error.message
+        });
     }
-    return res.status(400).json({ success: false, message: error.message });
-  }
-  res.status(201).json(data);
 });
+
+// --------------------------------------------------
+// UPDATE EMPLOYEE
+// --------------------------------------------------
 
 app.patch("/api/employees/:empId", authenticate, requireAdmin, async (req, res) => {
-  const { password, ...updates } =
-    req.body && typeof req.body === "object" ? req.body : {};
-
-  if (updates.email) {
-    updates.email = String(updates.email).trim().toLowerCase();
-  }
-
-  const { data: current, error: currentError } = await req.supabase
-    .from("employee")
-    .select("emp_id,email,user_id")
-    .eq("emp_id", req.params.empId)
-    .maybeSingle();
-
-  if (currentError) {
-    console.error("Update employee lookup error:", currentError.message);
-    return res.status(400).json({ success: false, message: currentError.message });
-  }
-  if (!current) {
-    return res.status(404).json({ success: false, message: "Employee not found." });
-  }
-
-  if (typeof password === "string" && password.length > 0) {
-    if (password.length < 8) {
-      return res.status(400).json({
-        success: false,
-        message: "The new login password must be at least 8 characters.",
-      });
-    }
-    if (!accountLookupClient) {
-      return res.status(503).json({
-        success: false,
-        message: "Login account updates are not configured on the server.",
-      });
-    }
-
     try {
-      const authUser = await findAuthUser({
-        id: current.user_id,
-        email: updates.email || current.email,
-      });
+        const targetEmpId = String(req.params.empId || "").trim();
+        const body = req.body || {};
 
-      if (authUser) {
-        const { error } = await accountLookupClient.auth.admin.updateUserById(
-          authUser.id,
-          { password, email_confirm: true },
-        );
-        if (error) throw error;
-        updates.user_id = authUser.id;
-      } else {
-        const { data: created, error } =
-          await accountLookupClient.auth.admin.createUser({
-            email: updates.email || current.email,
-            password,
-            email_confirm: true,
-          });
-        if (error) throw error;
-        updates.user_id = created.user.id;
-      }
+        if (!targetEmpId) {
+            return res.status(400).json({
+                success: false,
+                message: "Employee ID is required."
+            });
+        }
+
+        // Required fields cannot be blanked out when they are supplied.
+        for (const field of ["emp_id", "first_name", "last_name", "email"]) {
+            if (body[field] !== undefined && !String(body[field]).trim()) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Employee ID, first name, last name and email are required."
+                });
+            }
+        }
+
+        const trimmedPassword = String(body.password || "").trim();
+
+        if (trimmedPassword && trimmedPassword.length < 8) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 8 characters."
+            });
+        }
+
+        const pool = await getPool();
+
+        const existing = await pool.request()
+            .input("targetEmpId", sql.VarChar(50), targetEmpId)
+            .query(`
+                SELECT COUNT(*) AS total
+                FROM dbo.Employee
+                WHERE emp_id = @targetEmpId
+            `);
+
+        if (existing.recordset[0].total === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Employee not found."
+            });
+        }
+
+        const request = pool.request()
+            .input("targetEmpId", sql.VarChar(50), targetEmpId);
+
+        const assignments = [];
+
+        const fieldMap = [
+            ["emp_id", sql.VarChar(50), (v) => String(v).trim()],
+            ["first_name", sql.NVarChar(100), (v) => String(v).trim()],
+            ["last_name", sql.NVarChar(100), (v) => String(v).trim()],
+            ["email", sql.NVarChar(255), (v) => String(v).trim().toLowerCase()],
+            ["mobile", sql.VarChar(20), (v) => v || null],
+            ["department", sql.NVarChar(100), (v) => v || null],
+            ["designation", sql.NVarChar(100), (v) => v || null],
+            ["joining_date", sql.Date, (v) => v || null],
+            ["employee_type", sql.VarChar(50), (v) => v || null],
+            ["alternate_mobile", sql.VarChar(20), (v) => v || null],
+            ["gender", sql.VarChar(20), (v) => v || null],
+            ["dob", sql.Date, (v) => v || null],
+            ["salary", sql.Decimal(12, 2), (v) => {
+                const n = Number(v);
+                return v === "" || v === null || v === undefined || Number.isNaN(n) ? null : n;
+            }],
+            ["leave_balance", sql.Int, (v) => {
+                const n = Number(v);
+                return Number.isNaN(n) ? 0 : n;
+            }],
+            ["permanent_address", sql.NVarChar(sql.MAX), (v) => v || null],
+            ["temporary_address", sql.NVarChar(sql.MAX), (v) => v || null],
+            ["marital_status", sql.VarChar(50), (v) => v || null],
+            ["status", sql.VarChar(20), (v) => v || null]
+        ];
+
+        for (const [column, type, transform] of fieldMap) {
+            if (body[column] === undefined) {
+                continue;
+            }
+
+            if (!(await hasColumn("Employee", column))) {
+                continue;
+            }
+
+            request.input(column, type, transform(body[column]));
+            assignments.push(`[${column}] = @${column}`);
+        }
+
+        if (trimmedPassword && await hasColumn("Employee", "password_hash")) {
+            const passwordHash = await bcrypt.hash(trimmedPassword, 10);
+            request.input("password_hash", sql.VarChar(255), passwordHash);
+            assignments.push("[password_hash] = @password_hash");
+        }
+
+        if (!assignments.length) {
+            return res.status(400).json({
+                success: false,
+                message: "No employee fields were provided for update."
+            });
+        }
+
+        const result = await request.query(`
+            UPDATE dbo.Employee
+            SET ${assignments.join(", ")}
+            WHERE emp_id = @targetEmpId;
+
+            SELECT @@ROWCOUNT AS affected;
+        `);
+
+        if (result.recordset[0].affected === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Employee not found."
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: "Employee updated successfully."
+        });
+
     } catch (error) {
-      console.error("Update employee login error:", error.message);
-      return res.status(400).json({
-        success: false,
-        message: `Unable to update employee login: ${error.message}`,
-      });
+        console.error("Update employee error:", error.message);
+
+        const duplicate = /duplicate|unique|primary key/i.test(error.message || "");
+
+        return res.status(duplicate ? 409 : 400).json({
+            success: false,
+            message: duplicate
+                ? "Another employee already uses this Employee ID or email."
+                : "Unable to update employee.",
+            error: error.message
+        });
     }
-  }
-
-  const { data, error } = await req.supabase
-    .from("employee")
-    .update(updates)
-    .eq("emp_id", req.params.empId)
-    .select(EMPLOYEE_SELECT)
-    .maybeSingle();
-
-  if (error) {
-    console.error("Update employee API error:", error.message);
-    return res.status(400).json({ success: false, message: error.message });
-  }
-  res.json(data);
 });
+
+// --------------------------------------------------
+// DELETE EMPLOYEE
+// --------------------------------------------------
 
 app.delete("/api/employees/:empId", authenticate, requireAdmin, async (req, res) => {
-  const { data, error } = await req.supabase
-    .from("employee")
-    .delete()
-    .eq("emp_id", req.params.empId)
-    .select("emp_id")
-    .maybeSingle();
+    try {
+        const targetEmpId = String(req.params.empId || "").trim();
 
-  if (error) {
-    console.error("Delete employee API error:", error.message);
-    return res.status(400).json({ success: false, message: error.message });
-  }
-  if (!data) {
-    return res.status(404).json({ success: false, message: "Employee not found." });
-  }
-  res.json({ success: true });
+        if (!targetEmpId) {
+            return res.status(400).json({
+                success: false,
+                message: "Employee ID is required."
+            });
+        }
+
+        const pool = await getPool();
+
+        const result = await pool.request()
+            .input("targetEmpId", sql.VarChar(50), targetEmpId)
+            .query(`
+                DELETE FROM dbo.Employee
+                WHERE emp_id = @targetEmpId;
+
+                SELECT @@ROWCOUNT AS affected;
+            `);
+
+        if (result.recordset[0].affected === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Employee not found."
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: "Employee deleted successfully."
+        });
+
+    } catch (error) {
+        console.error("Delete employee error:", error.message);
+
+        const linked = /foreign key|reference|constraint/i.test(error.message || "");
+
+        return res.status(linked ? 409 : 400).json({
+            success: false,
+            message: linked
+                ? "This employee has linked records (leave/attendance) and cannot be deleted."
+                : "Unable to delete employee.",
+            error: error.message
+        });
+    }
 });
+
+// --------------------------------------------------
+// GET LEAVE REQUESTS
+// --------------------------------------------------
 
 app.get("/api/leave-requests", authenticate, async (req, res) => {
-  let isAdmin;
-  try {
-    isAdmin = await isAdminEmail(req.supabase, req.user.email);
-  } catch (error) {
-    console.error("Leave admin check error:", error.message);
-    return res.status(500).json({ success: false, message: "Unable to load leave requests." });
-  }
+    try {
+        const pool = await getPool();
 
-  let query = req.supabase
-    .from("leave_requests")
-    .select(
-      "leave_request_id,user_id,emp_id,request_type,leave_type,from_date,to_date,days,reason,status,applied_at",
-    );
+        let result;
 
-  if (!isAdmin) {
-    query = query.eq("user_id", req.user.id);
-  }
+        if (req.user.role === "admin") {
+            result = await pool.request().query(`
+                SELECT
+                    lr.*,
+                    e.first_name,
+                    e.last_name,
+                    e.email
+                FROM dbo.LeaveRequest lr
+                LEFT JOIN dbo.Employee e
+                    ON e.emp_id = lr.emp_id
+                ORDER BY lr.applied_at DESC
+            `);
+        } else {
+            result = await pool.request()
+                .input("empId", sql.VarChar(50), req.user.empId)
+                .query(`
+                    SELECT *
+                    FROM dbo.LeaveRequest
+                    WHERE emp_id = @empId
+                    ORDER BY applied_at DESC
+                `);
+        }
 
-  const { data: requests, error } = await query.order("leave_request_id", {
-    ascending: false,
-  });
+        return res.json({
+            success: true,
+            leaveRequests: result.recordset
+        });
 
-  if (error) {
-    console.error("Leave requests API error:", error.message);
-    return res.status(500).json({ success: false, message: "Unable to load leave requests." });
-  }
+    } catch (error) {
+        console.error("Leave request error:", error.message);
 
-  const employeeIds = [...new Set(requests.map((request) => request.user_id).filter(Boolean))];
-  let employeesByUserId = new Map();
-
-  if (employeeIds.length) {
-    const { data: employees, error: employeeError } = await req.supabase
-      .from("employee")
-      .select("user_id,emp_id,first_name,last_name,email")
-      .in("user_id", employeeIds);
-
-    if (employeeError) {
-      console.error("Leave employee lookup error:", employeeError.message);
-      return res.status(500).json({ success: false, message: "Unable to load leave request owners." });
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load leave requests.",
+            error: error.message
+        });
     }
-
-    employeesByUserId = new Map(employees.map((employee) => [employee.user_id, employee]));
-  }
-
-  res.json(
-    requests.map((request) => {
-      const employee = employeesByUserId.get(request.user_id);
-      return {
-        LeaveID: request.leave_request_id,
-        EmpId: employee?.emp_id || request.emp_id || "",
-        Name: employee
-          ? [employee.first_name, employee.last_name].filter(Boolean).join(" ")
-          : "",
-        Email: employee?.email || req.user.email,
-        RequestType: request.request_type,
-        LeaveType: request.leave_type,
-        FromDate: request.from_date,
-        ToDate: request.to_date,
-        Days: request.days,
-        Reason: request.reason,
-        Status: request.status,
-        AppliedDate: request.applied_at,
-      };
-    }),
-  );
 });
+
+// --------------------------------------------------
+// APPLY LEAVE
+// --------------------------------------------------
 
 app.post("/api/apply-leave", authenticate, async (req, res) => {
-  const { requestType, leaveType, fromDate, toDate, days, reason } = req.body;
-  if (
-    !requestType ||
-    !fromDate ||
-    !toDate ||
-    !Number.isInteger(Number(days)) ||
-    Number(days) < 1 ||
-    !reason
-  ) {
-    return res.status(400).json({ success: false, message: "Valid leave request details are required." });
-  }
+    try {
+        const {
+            requestType,
+            leaveType,
+            fromDate,
+            toDate,
+            days,
+            reason
+        } = req.body;
 
-  const { data: employee, error: employeeError } = await req.supabase
-    .from("employee")
-    .select("emp_id")
-    .eq("email", req.user.email)
-    .maybeSingle();
+        if (
+            !["Leave", "Work From Home"].includes(requestType) ||
+            !fromDate ||
+            !toDate ||
+            !reason
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid leave request details are required."
+            });
+        }
 
-  if (employeeError) {
-    console.error("Leave profile lookup error:", employeeError.message);
-    return res.status(500).json({ success: false, message: "Unable to load employee profile." });
-  }
-  if (!employee) {
-    return res.status(404).json({ success: false, message: "Employee profile not found." });
-  }
+        if (requestType === "Leave" && !leaveType) {
+            return res.status(400).json({
+                success: false,
+                message: "Leave type is required."
+            });
+        }
 
-  const { data, error } = await req.supabase
-    .from("leave_requests")
-    .insert({
-      user_id: req.user.id,
-      emp_id: employee.emp_id,
-      request_type: requestType,
-      leave_type: requestType === "Leave" ? leaveType || null : null,
-      from_date: fromDate,
-      to_date: toDate,
-      days: Number(days),
-      reason,
-    })
-    .select("leave_request_id")
-    .maybeSingle();
+        const start = new Date(fromDate);
+        const end = new Date(toDate);
 
-  if (error) {
-    console.error("Apply leave API error:", error.message);
-    return res.status(400).json({ success: false, message: error.message });
-  }
-  res.status(201).json({ success: true, leaveRequestId: data.leave_request_id });
+        if (
+            Number.isNaN(start.getTime()) ||
+            Number.isNaN(end.getTime()) ||
+            end < start
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid leave dates."
+            });
+        }
+
+        const calculatedDays =
+            (Math.floor((Date.UTC(end.getFullYear(), end.getMonth(), end.getDate()) -
+            Date.UTC(start.getFullYear(), start.getMonth(), start.getDate())) /
+            86400000) + 1);
+
+        const totalDays = days === undefined
+            ? calculatedDays
+            : Number(days);
+
+        if (!Number.isFinite(totalDays) || totalDays <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Leave days must be greater than zero."
+            });
+        }
+
+        const pool = await getPool();
+
+        const employeeResult = await pool.request()
+            .input("empId", sql.VarChar(50), req.user.empId)
+            .query(`
+                SELECT id, emp_id
+                FROM dbo.Employee
+                WHERE emp_id = @empId
+            `);
+
+        const employee = employeeResult.recordset[0];
+
+        if (!employee) {
+            return res.status(400).json({
+                success: false,
+                message: "Employee record not found."
+            });
+        }
+
+        const request = pool.request()
+            .input("employee_id", sql.BigInt, employee.id)
+            .input("emp_id", sql.VarChar(50), req.user.empId)
+            .input("request_type", sql.VarChar(50), requestType)
+            .input("leave_type", sql.NVarChar(100),
+                requestType === "Leave" ? leaveType : null)
+            .input("from_date", sql.Date, fromDate)
+            .input("to_date", sql.Date, toDate)
+            .input("days", sql.Decimal(5, 2), totalDays)
+            .input("reason", sql.NVarChar(sql.MAX), reason);
+
+        const result = await request.query(`
+            INSERT INTO dbo.LeaveRequest (
+                employee_id,
+                emp_id,
+                request_type,
+                leave_type,
+                from_date,
+                to_date,
+                days,
+                reason
+            )
+            OUTPUT INSERTED.leave_request_id,
+                   INSERTED.status,
+                   INSERTED.applied_at
+            VALUES (
+                @employee_id,
+                @emp_id,
+                @request_type,
+                @leave_type,
+                @from_date,
+                @to_date,
+                @days,
+                @reason
+            )
+        `);
+
+        return res.status(201).json({
+            success: true,
+            message: "Leave request submitted successfully.",
+            leaveRequest: result.recordset[0]
+        });
+
+    } catch (error) {
+        console.error("Apply leave error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to submit leave request.",
+            error: error.message
+        });
+    }
 });
+
+// --------------------------------------------------
+// APPROVE OR REJECT LEAVE
+// --------------------------------------------------
 
 app.patch(
-  "/api/leave-requests/:leaveId/status",
-  authenticate,
-  requireAdmin,
-  async (req, res) => {
-    const leaveId = Number(req.params.leaveId);
-    const { status } = req.body;
-    if (!Number.isInteger(leaveId) || !["Approved", "Rejected"].includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid leave request ID and Approved/Rejected status are required.",
-      });
-    }
+    "/api/leave-requests/:leaveId/status",
+    authenticate,
+    requireAdmin,
+    async (req, res) => {
+        try {
+            const leaveId = Number(req.params.leaveId);
+            const { status, admin_remarks } = req.body;
 
-    const { data, error } = await req.supabase
-      .from("leave_requests")
-      .update({ status })
-      .eq("leave_request_id", leaveId)
-      .select("leave_request_id,status")
-      .maybeSingle();
+            if (
+                !Number.isInteger(leaveId) ||
+                leaveId <= 0 ||
+                !["Approved", "Rejected"].includes(status)
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Valid leave request ID and status are required."
+                });
+            }
 
-    if (error) {
-      console.error("Update leave status API error:", error.message);
-      return res.status(400).json({ success: false, message: error.message });
+            const pool = await getPool();
+
+            const result = await pool.request()
+                .input("leaveId", sql.BigInt, leaveId)
+                .input("status", sql.VarChar(50), status)
+                .input("remarks", sql.NVarChar(sql.MAX), admin_remarks || null)
+                .query(`
+                    UPDATE dbo.LeaveRequest
+                    SET
+                        status = @status,
+                        admin_remarks = @remarks,
+                        reviewed_at = SYSUTCDATETIME()
+                    WHERE leave_request_id = @leaveId;
+
+                    SELECT @@ROWCOUNT AS affected;
+                `);
+
+            if (result.recordset[0].affected === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Leave request not found."
+                });
+            }
+
+            return res.json({
+                success: true,
+                message: `Leave request ${status.toLowerCase()} successfully.`,
+                leaveId,
+                status
+            });
+
+        } catch (error) {
+            console.error("Leave approval error:", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Unable to update leave request.",
+                error: error.message
+            });
+        }
     }
-    if (!data) {
-      return res.status(404).json({ success: false, message: "Leave request not found." });
-    }
-    res.json({ success: true, leaveId: data.leave_request_id, status: data.status });
-  },
 );
 
-app.post("/api/resource-request", async (req, res) => {
-  const { name, email, company, resourceName, consent } = req.body;
+// --------------------------------------------------
+// ATTENDANCE - READ ONLY UNTIL COLUMNS ARE VERIFIED
+// --------------------------------------------------
 
-  if (!name || !email || !resourceName || !consent) {
-    return res.status(400).json({ message: "Required fields are missing." });
-  }
+app.get("/api/attendance", authenticate, async (req, res) => {
+    try {
+        const pool = await getPool();
 
-  const emailUser = process.env.EMAIL_USER;
-  const emailPass = process.env.EMAIL_PASS;
+        const hasEmpId = await hasColumn("Attendance", "emp_id");
 
-  if (
-    !emailUser ||
-    !emailPass ||
-    emailUser.includes("your.email") ||
-    emailPass.includes("your_gmail")
-  ) {
-    console.error("Real EMAIL_USER and EMAIL_PASS are not configured in Backend/.env");
-    return res.status(500).json({
-      message: "Email service is not configured. Add a Gmail App Password to the backend environment.",
-    });
-  }
+        let result;
 
-  const transporter = nodemailer.createTransport({
-    service: "gmail",
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
-    },
-  });
+        if (req.user.role === "admin") {
+            result = await pool.request().query(`
+                SELECT *
+                FROM dbo.Attendance
+            `);
+        } else if (hasEmpId) {
+            result = await pool.request()
+                .input("empId", sql.VarChar(50), req.user.empId)
+                .query(`
+                    SELECT *
+                    FROM dbo.Attendance
+                    WHERE emp_id = @empId
+                `);
+        } else {
+            return res.status(501).json({
+                success: false,
+                message: "Attendance employee relationship needs to be configured using the actual table columns."
+            });
+        }
 
-  try {
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: "aravinth.p@dbsoltechnologies.com",
-      replyTo: email,
-      subject: `Guide request: ${resourceName}`,
-      text: [
-        `Full name: ${name}`,
-        `Work email: ${email}`,
-        `Company: ${company || "-"}`,
-        `Resource: ${resourceName}`,
-        `Consent: ${consent}`,
-      ].join("\n"),
-    });
+        return res.json({
+            success: true,
+            attendance: result.recordset
+        });
 
-    return res.json({ success: true });
-  } catch (error) {
-    console.error("Failed to send resource request:", error.message);
-    return res.status(502).json({ message: "The email could not be sent." });
-  }
+    } catch (error) {
+        console.error("Attendance error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load attendance.",
+            error: error.message
+        });
+    }
 });
 
+// --------------------------------------------------
+// ADMIN DETAILS
+// --------------------------------------------------
+
+app.get("/api/admins", authenticate, requireAdmin, async (req, res) => {
+    try {
+        const pool = await getPool();
+
+        const result = await pool.request().query(`
+            SELECT
+                id,
+                admin_id,
+                admin_name,
+                email,
+                phone,
+                created_at
+            FROM dbo.Admin
+            ORDER BY id
+        `);
+
+        return res.json({
+            success: true,
+            admins: result.recordset
+        });
+
+    } catch (error) {
+        console.error("Admin details error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load admins."
+        });
+    }
+});
+
+// --------------------------------------------------
+// EMAIL CONFIGURATION
+// --------------------------------------------------
+
+const getEmailTransporter = () => {
+    const { EMAIL_USER, EMAIL_PASS } = process.env;
+
+    if (!EMAIL_USER || !EMAIL_PASS) {
+        throw new Error("Email service is not configured.");
+    }
+
+    return nodemailer.createTransport({
+        service: "gmail",
+        auth: {
+            user: EMAIL_USER,
+            pass: EMAIL_PASS
+        }
+    });
+};
+
+app.post("/api/resource-request", async (req, res) => {
+    try {
+        const { name, email, company, resourceName, consent } = req.body;
+
+        if (!name || !email || !resourceName || !consent) {
+            return res.status(400).json({
+                success: false,
+                message: "Required fields are missing."
+            });
+        }
+
+        const transporter = getEmailTransporter();
+
+        await transporter.sendMail({
+            from: process.env.EMAIL_USER,
+            to: process.env.ADMIN_EMAIL || process.env.EMAIL_USER,
+            replyTo: email,
+            subject: `Guide request: ${resourceName}`,
+            text: [
+                `Name: ${name}`,
+                `Email: ${email}`,
+                `Company: ${company || "-"}`,
+                `Resource: ${resourceName}`,
+                `Consent: ${consent}`
+            ].join("\n")
+        });
+
+        return res.json({
+            success: true,
+            message: "Resource request email sent."
+        });
+
+    } catch (error) {
+        console.error("Resource email error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+});
+
+// --------------------------------------------------
+// CONTACT FORM
+// --------------------------------------------------
+
 app.post("/api/contact", async (req, res) => {
-  const body = req.body && typeof req.body === "object" ? req.body : {};
+    try {
+        const { name, email, company, phone, message } = req.body;
 
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  const email = typeof body.email === "string" ? body.email.trim() : "";
-  const company = typeof body.company === "string" ? body.company.trim() : "";
-  const phone = typeof body.phone === "string" ? body.phone.trim() : "";
-  const message = typeof body.message === "string" ? body.message.trim() : "";
+        if (
+            !name ||
+            !email ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+            !message
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid contact details are required."
+            });
+        }
 
-  if (
-    !name ||
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-    !message
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Please provide valid contact details.",
-    });
-  }
+        const transporter = getEmailTransporter();
 
-  const { EMAIL_USER, EMAIL_PASS, ADMIN_EMAIL } = process.env;
+        const adminEmail = process.env.ADMIN_EMAIL;
 
-  if (!EMAIL_USER || !EMAIL_PASS || !ADMIN_EMAIL) {
-    console.error("Gmail configuration missing.");
+        if (!adminEmail) {
+            return res.status(500).json({
+                success: false,
+                message: "ADMIN_EMAIL is not configured."
+            });
+        }
 
-    return res.status(500).json({
-      success: false,
-      message: "Email service is not configured.",
-    });
-  }
-
-  const transporter = nodemailer.createTransport({
-    service: "gmail",
-    auth: {
-      user: EMAIL_USER,
-      pass: EMAIL_PASS,
-    },
-  });
-  try {
-    // Send alert to admin
-
-    await transporter.sendMail({
-      from: EMAIL_USER,
-      to: ADMIN_EMAIL,
-      replyTo: email,
-      subject: "New Website Enquiry",
-      text: `
-New enquiry received!
-
+        await transporter.sendMail({
+            from: process.env.EMAIL_USER,
+            to: adminEmail,
+            replyTo: email,
+            subject: "New Website Enquiry",
+            text: `
 Name: ${name}
 Email: ${email}
 Company: ${company || "-"}
 Phone: ${phone || "-"}
+Message: ${message}
+            `
+        });
 
-Message:
-${message}
-      `,
-    });
+        return res.json({
+            success: true,
+            message: "Contact email sent successfully."
+        });
 
-    // Auto reply to customer
+    } catch (error) {
+        console.error("Contact email error:", error.message);
 
-    await transporter.sendMail({
-      from: EMAIL_USER,
-      to: email,
-      subject: "Thank You for Contacting DBSol Technologies",
-      text: `
-Dear ${name},
-
-Thank you for contacting DBSol Technologies.
-
-We have received your enquiry and our team will review it shortly.
-
-One of our consultants will contact you soon.
-
-Regards,
-DBSol Technologies
-https://dbsoltechnologies.com
-      `,
-    });
-
-    return res.json({
-      success: true,
-      message: "Email sent successfully.",
-    });
-
-  } catch (error) {
-    console.error("Email send error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Unable to send email.",
-    });
-  }
+        return res.status(500).json({
+            success: false,
+            message: "Unable to send contact email."
+        });
+    }
 });
-// Health Check Route
+
+// --------------------------------------------------
+// HEALTH CHECK
+// --------------------------------------------------
+
 app.get("/", (req, res) => {
-  res.json({
-    success: true,
-    message: "DBSOL Backend Running",
-  });
+    res.json({
+        success: true,
+        message: "Employee Management Portal API is running."
+    });
 });
 
-// Start Server (skipped on Vercel, where the app is exported as a function)
-const PORT = process.env.PORT || process.env.SERVER_PORT || 5000;
+app.get("/api/health", async (req, res) => {
+    try {
+        const pool = await getPool();
 
-if (!supabaseConfigured) {
-  console.warn("Supabase is not configured; Supabase-backed endpoints are unavailable.");
-}
+        const result = await pool.request().query(`
+            SELECT
+                @@SERVERNAME AS ServerName,
+                DB_NAME() AS DatabaseName
+        `);
 
-if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
-    console.log(`✅ Server running on port ${PORT}`);
-    console.log(`✅ Contact API: http://localhost:${PORT}/api/contact`);
-  });
-}
+        return res.json({
+            success: true,
+            message: "SQL Server connected successfully.",
+            server: result.recordset[0].ServerName,
+            database: result.recordset[0].DatabaseName
+        });
+
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: "Database connection failed.",
+            error: error.message
+        });
+    }
+});
+
+// --------------------------------------------------
+// SERVER START
+// --------------------------------------------------
+
+const startServer = async () => {
+    try {
+        await getPool();
+
+        console.log("SQL Server connected successfully.");
+        console.log("Database: DBSOL");
+
+        app.listen(PORT, () => {
+            console.log(`Server running at http://localhost:${PORT}`);
+        });
+
+    } catch (error) {
+        console.error("Server startup failed:", error.message);
+        process.exit(1);
+    }
+};
+
+startServer();
 
 export default app;
